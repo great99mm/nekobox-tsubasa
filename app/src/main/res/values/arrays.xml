@@ -530,4 +530,24 @@
         <item>@string/sniff_override</item>
     </string-array>
 
+    <string-array name="tsubasa_obfs_prefix_entry" translatable="false">
+        <item>none</item>
+        <item>tls</item>
+    </string-array>
+
+    <string-array name="tsubasa_obfs_prefix_value" translatable="false">
+        <item>none</item>
+        <item>tls</item>
+    </string-array>
+
+    <string-array name="tsubasa_look_entry">
+        <item>@string/off</item>
+        <item>quic</item>
+    </string-array>
+
+    <string-array name="tsubasa_look_value" translatable="false">
+        <item></item>
+        <item>quic</item>
+    </string-array>
+
 </resources>

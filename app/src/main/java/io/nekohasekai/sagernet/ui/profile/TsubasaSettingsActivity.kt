@@ -6,12 +6,15 @@ import android.view.inputmethod.EditorInfo
 import android.widget.Toast
 import androidx.preference.EditTextPreference
 import androidx.preference.PreferenceFragmentCompat
+import androidx.preference.SwitchPreference
 import io.nekohasekai.sagernet.Key
 import io.nekohasekai.sagernet.R
 import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.database.preference.EditTextPreferenceModifiers
 import io.nekohasekai.sagernet.fmt.tsubasa.TsubasaBean
 import io.nekohasekai.sagernet.fmt.tsubasa.TsubasaPortInput
+import moe.matsuri.nb4a.ui.SimpleMenuPreference
+import org.json.JSONObject
 
 class TsubasaSettingsActivity : ProfileSettingsActivity<TsubasaBean>() {
 
@@ -26,6 +29,15 @@ class TsubasaSettingsActivity : ProfileSettingsActivity<TsubasaBean>() {
         DataStore.profileCacheStore.putBoolean("tsubasaObfs", obfs)
         DataStore.profileCacheStore.putString("tsubasaPaths", (paths ?: 4).coerceIn(1, 16).toString())
         DataStore.profileCacheStore.putString("tsubasaExtra", extra)
+        val extraObj = parseExtraJson(extra)
+        val obfsPrefix = extraObj.optString("obfsPrefix").trim().lowercase()
+            .takeIf { it == "tls" || it == "none" } ?: "none"
+        val look = extraObj.optString("look").trim().lowercase()
+            .takeIf { it == "quic" } ?: ""
+        val sni = extraObj.optString("sni").ifBlank { extraObj.optString("lookName") }.trim()
+        DataStore.profileCacheStore.putString("tsubasaObfsPrefix", obfsPrefix)
+        DataStore.profileCacheStore.putString("tsubasaLook", look)
+        DataStore.profileCacheStore.putString("tsubasaSni", sni)
         DataStore.profileCacheStore.putString("tsubasaPortRange", TsubasaPortInput.range(portRange).orEmpty())
         DataStore.profileCacheStore.putString(
             "tsubasaPortHopSeconds",
@@ -44,7 +56,25 @@ class TsubasaSettingsActivity : ProfileSettingsActivity<TsubasaBean>() {
         obfs = DataStore.profileCacheStore.getBoolean("tsubasaObfs", false)
         paths = DataStore.profileCacheStore.getString("tsubasaPaths")
             ?.trim()?.toIntOrNull()?.coerceIn(1, 16) ?: 4
-        extra = DataStore.profileCacheStore.getString("tsubasaExtra", "") ?: ""
+        val extraObj = parseExtraJson(DataStore.profileCacheStore.getString("tsubasaExtra", ""))
+        val obfsPrefix = DataStore.profileCacheStore.getString("tsubasaObfsPrefix")
+            ?.trim()?.lowercase()?.takeIf { it == "tls" || it == "none" } ?: "none"
+        val look = DataStore.profileCacheStore.getString("tsubasaLook")
+            ?.trim()?.lowercase()?.takeIf { it == "quic" } ?: ""
+        val sni = DataStore.profileCacheStore.getString("tsubasaSni").orEmpty().trim()
+        extraObj.put("obfsPrefix", obfsPrefix)
+        if (look == "quic") {
+            // 与 v1.312.25 协议一致：启用 QUIC look 时自动关闭 obfs，避免配置冲突
+            obfs = false
+            extraObj.put("look", "quic")
+            if (sni.isNotEmpty()) extraObj.put("sni", sni) else extraObj.remove("sni")
+            extraObj.remove("lookName")
+        } else {
+            extraObj.remove("look")
+            extraObj.remove("sni")
+            extraObj.remove("lookName")
+        }
+        extra = extraObj.toString()
         portRange = endpoint?.range
             ?: TsubasaPortInput.range(DataStore.profileCacheStore.getString("tsubasaPortRange"))
             ?: TsubasaPortInput.range(portRange).orEmpty()
@@ -97,6 +127,21 @@ class TsubasaSettingsActivity : ProfileSettingsActivity<TsubasaBean>() {
         findPreference<EditTextPreference>(Key.SERVER_PASSWORD)!!.apply {
             summaryProvider = PasswordSummaryProvider
         }
+        val obfsPreference = findPreference<SwitchPreference>("tsubasaObfs")!!
+        val lookPreference = findPreference<SimpleMenuPreference>("tsubasaLook")!!
+        lookPreference.setOnPreferenceChangeListener { _, newValue ->
+            if (newValue == "quic" && obfsPreference.isChecked) {
+                obfsPreference.isChecked = false
+            }
+            true
+        }
+        obfsPreference.setOnPreferenceChangeListener { _, newValue ->
+            if (newValue == true && lookPreference.value == "quic") {
+                lookPreference.value = ""
+            }
+            true
+        }
+
         findPreference<EditTextPreference>("tsubasaPaths")!!.apply {
             setOnBindEditTextListener(EditTextPreferenceModifiers.Number)
         }
@@ -133,6 +178,11 @@ class TsubasaSettingsActivity : ProfileSettingsActivity<TsubasaBean>() {
     private fun EditTextPreference.rejectInput(message: String): Boolean {
         Toast.makeText(context, message, Toast.LENGTH_LONG).show()
         return false
+    }
+
+    private fun parseExtraJson(raw: String?): JSONObject {
+        if (raw.isNullOrBlank()) return JSONObject()
+        return runCatching { JSONObject(raw) }.getOrElse { JSONObject() }
     }
 
     private companion object {

@@ -27,6 +27,24 @@
         <SwitchPreference
             app:key="tsubasaObfs"
             app:title="Obfs" />
+        <moe.matsuri.nb4a.ui.SimpleMenuPreference
+            app:defaultValue="none"
+            app:entries="@array/tsubasa_obfs_prefix_entry"
+            app:entryValues="@array/tsubasa_obfs_prefix_value"
+            app:key="tsubasaObfsPrefix"
+            app:title="Obfs Prefix"
+            app:useSimpleSummaryProvider="true" />
+        <moe.matsuri.nb4a.ui.SimpleMenuPreference
+            app:defaultValue=""
+            app:entries="@array/tsubasa_look_entry"
+            app:entryValues="@array/tsubasa_look_value"
+            app:key="tsubasaLook"
+            app:title="Look (QUIC Disguise)"
+            app:useSimpleSummaryProvider="true" />
+        <EditTextPreference
+            app:key="tsubasaSni"
+            app:title="SNI (for Look=quic)"
+            app:useSimpleSummaryProvider="true" />
         <EditTextPreference
             app:key="tsubasaPaths"
             app:title="Paths (1-16)"

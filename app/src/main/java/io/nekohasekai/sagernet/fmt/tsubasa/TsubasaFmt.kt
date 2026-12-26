@@ -4,25 +4,225 @@ import android.util.Base64
 import moe.matsuri.nb4a.proxy.config.ConfigBean
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 
-/** tsubasa://import/v1/<base64url JSON> parsing / generation and the
- *  ConfigBean-column persistence shim (Room schema unchanged). */
+/** tsubasa://import/v1/<base64url JSON> 与官方 tsubasa://PASSWORD@HOST:PORT?...#NAME
+ *  链接解析/生成及 ConfigBean 持久化适配（保持 Room Schema 不变）。 */
 
 fun parseTsubasa(link: String): TsubasaBean {
-    val prefix = "tsubasa://import/v1/"
     val trimmed = link.trim()
-    require(trimmed.startsWith(prefix)) { "not a tsubasa import link" }
-    // tolerate whitespace/newlines from clipboard wrapping and missing padding
-    var payload = trimmed.removePrefix(prefix).filter { !it.isWhitespace() }
-    payload = payload.substringBefore('#').substringBefore('?')
-    while (payload.length % 4 != 0) payload += "="
-    val decoded = try {
-        java.util.Base64.getUrlDecoder().decode(payload)
-    } catch (e: IllegalArgumentException) {
-        // fall back to standard alphabet just in case
-        java.util.Base64.getDecoder().decode(payload)
+    val v1Prefix = "tsubasa://import/v1/"
+    if (trimmed.startsWith(v1Prefix)) {
+        // 兼容剪贴板折行空白与缺失的 Base64 填充符
+        var payload = trimmed.removePrefix(v1Prefix).filter { !it.isWhitespace() }
+        payload = payload.substringBefore('#').substringBefore('?')
+        while (payload.length % 4 != 0) payload += "="
+        val decoded = try {
+            java.util.Base64.getUrlDecoder().decode(payload)
+        } catch (e: IllegalArgumentException) {
+            java.util.Base64.getDecoder().decode(payload)
+        }
+        return tsubasaBeanFromJson(JSONObject(String(decoded, Charsets.UTF_8)))
     }
-    return tsubasaBeanFromJson(JSONObject(String(decoded, Charsets.UTF_8)))
+    if (trimmed.startsWith("tsubasa://")) {
+        return parseTsubasaStandardUri(trimmed)
+    }
+    throw IllegalArgumentException("not a tsubasa link")
+}
+
+/**
+ * 解析官方 tsubasa-tun -link / subscribe 格式：
+ * tsubasa://PASSWORD@HOST:PORT?obfs=tls&look=quic&sni=...&ip=...&also=...#NAME
+ */
+private fun parseTsubasaStandardUri(raw: String): TsubasaBean {
+    val withoutScheme = raw.removePrefix("tsubasa://")
+    val hashIdx = withoutScheme.indexOf('#')
+    val beforeFragment = if (hashIdx >= 0) withoutScheme.substring(0, hashIdx) else withoutScheme
+    val rawFragment = if (hashIdx >= 0) withoutScheme.substring(hashIdx + 1) else ""
+
+    val queryIdx = beforeFragment.indexOf('?')
+    val authorityAndPath = if (queryIdx >= 0) beforeFragment.substring(0, queryIdx) else beforeFragment
+    val rawQuery = if (queryIdx >= 0) beforeFragment.substring(queryIdx + 1) else ""
+
+    val authority = authorityAndPath.substringBefore('/')
+    require(authority.isNotEmpty()) { "tsubasa link missing server" }
+
+    val atIdx = authority.lastIndexOf('@')
+    val rawPassword = if (atIdx >= 0) authority.substring(0, atIdx) else ""
+    val hostPort = if (atIdx >= 0) authority.substring(atIdx + 1) else authority
+    require(hostPort.isNotEmpty()) { "tsubasa link missing host:port" }
+
+    val host: String
+    val portText: String
+    if (hostPort.startsWith("[")) {
+        val closeBracket = hostPort.indexOf(']')
+        require(closeBracket > 1 && closeBracket + 2 <= hostPort.length && hostPort[closeBracket + 1] == ':') {
+            "tsubasa link bad IPv6 host:port"
+        }
+        host = hostPort.substring(1, closeBracket)
+        portText = hostPort.substring(closeBracket + 2)
+    } else {
+        val colon = hostPort.lastIndexOf(':')
+        require(colon > 0) { "tsubasa link server must be host:port" }
+        host = hostPort.substring(0, colon)
+        portText = hostPort.substring(colon + 1)
+    }
+    require(host.isNotBlank()) { "tsubasa link missing host" }
+    val endpoint = TsubasaPortInput.endpoint(portText)
+        ?: throw IllegalArgumentException("tsubasa link bad port")
+
+    val params = linkedMapOf<String, String>()
+    if (rawQuery.isNotEmpty()) {
+        for (pair in rawQuery.split('&')) {
+            if (pair.isEmpty()) continue
+            val eq = pair.indexOf('=')
+            val key = percentDecode(if (eq >= 0) pair.substring(0, eq) else pair, plusAsSpace = true)
+                .lowercase()
+            val value = if (eq >= 0) {
+                percentDecode(pair.substring(eq + 1), plusAsSpace = true)
+            } else {
+                ""
+            }
+            params[key] = value
+        }
+    }
+
+    var transport = params["transport"].orEmpty().trim().lowercase().ifEmpty { "udp" }
+    var look = params["look"].orEmpty().trim().lowercase()
+    if (transport == "tcp") {
+        // 与上游 v1.312.25 subscribe.go 对齐：旧版 tcp 映射为 udp，look=tls 映射为 quic
+        transport = "udp"
+        if (look == "tls") look = "quic"
+    }
+    require(transport in setOf("udp", "faketcp", "faketcp-auto", "auto")) {
+        "tsubasa link bad transport: $transport"
+    }
+
+    val rawObfs = params["obfs"].orEmpty().trim().lowercase()
+    val obfsEnabled: Boolean
+    val obfsPrefix: String
+    when (rawObfs) {
+        "", "none", "false", "0" -> {
+            obfsEnabled = false
+            obfsPrefix = "none"
+        }
+        "tls" -> {
+            obfsEnabled = true
+            obfsPrefix = "tls"
+        }
+        "true", "1" -> {
+            obfsEnabled = true
+            obfsPrefix = "none"
+        }
+        else -> throw IllegalArgumentException("tsubasa link bad obfs: $rawObfs")
+    }
+
+    var sni = params["sni"].orEmpty().trim()
+    when (look) {
+        "" -> sni = ""
+        "quic", "tls" -> {
+            require(sni.isNotEmpty()) { "tsubasa link look=$look requires sni" }
+            require(!obfsEnabled) { "tsubasa link cannot set both obfs and look=$look" }
+        }
+        else -> throw IllegalArgumentException("tsubasa link bad look: $look")
+    }
+
+    val extra = JSONObject()
+    extra.put("transport", if (transport == "faketcp-auto") "auto" else transport)
+    extra.put("obfsPrefix", obfsPrefix)
+    if (look.isNotEmpty()) {
+        extra.put("look", look)
+        extra.put("sni", sni)
+        if (look == "quic") {
+            extra.put("rests", true)
+        }
+    }
+
+    val also = params["also"].orEmpty().trim()
+    if (also.isNotEmpty()) {
+        val entries = also.split(',').map { it.trim() }
+        require(entries.all { it.isNotEmpty() }) { "tsubasa link bad also parameter" }
+        extra.put("also", entries.joinToString(","))
+    }
+
+    val ipParam = params["ip"].orEmpty().trim()
+    if (ipParam.isNotEmpty()) {
+        for (rawCidr in ipParam.split(',')) {
+            val cidr = rawCidr.trim()
+            if (cidr.isEmpty()) continue
+            if (':' in cidr) {
+                extra.put("tunAddr6", normalizeTunHostCidr(cidr, isV6 = true))
+                extra.put("blockIPv6", false)
+            } else {
+                extra.put("tunAddr", normalizeTunHostCidr(cidr, isV6 = false))
+            }
+        }
+    }
+
+    val via = params["via"].orEmpty().trim()
+    if (via.isNotEmpty()) {
+        extra.put("via", via)
+    }
+
+    val decodedName = percentDecode(rawFragment, plusAsSpace = false).trim()
+    val defaultName = if (':' in host) "[$host]:${endpoint.port}" else "$host:${endpoint.port}"
+
+    return TsubasaBean().apply {
+        name = decodedName.ifEmpty { defaultName }
+        serverAddress = host
+        serverPort = endpoint.port
+        password = percentDecode(rawPassword, plusAsSpace = false)
+        fec = true
+        obfs = obfsEnabled
+        paths = 4
+        portRange = endpoint.range.orEmpty()
+        portHopSeconds = 0
+        this.extra = extra.toString()
+        initializeDefaultValues()
+    }
+}
+
+/** 若官方 -multi 链接给出了网段基址（如 10.9.0.0/24），自动偏移为可用主机地址（10.9.0.2/24）。 */
+private fun normalizeTunHostCidr(cidr: String, isV6: Boolean): String {
+    val slash = cidr.lastIndexOf('/')
+    if (slash <= 0) return cidr
+    val addr = cidr.substring(0, slash)
+    val prefix = cidr.substring(slash + 1).toIntOrNull() ?: return cidr
+    if (!isV6 && prefix < 31 && addr.endsWith(".0")) {
+        return addr.dropLast(2) + ".2/$prefix"
+    }
+    if (isV6 && prefix < 127 && addr.endsWith("::")) {
+        return "${addr}2/$prefix"
+    }
+    return cidr
+}
+
+private fun percentDecode(input: String, plusAsSpace: Boolean): String {
+    if ('%' !in input && (!plusAsSpace || '+' !in input)) return input
+    val out = ByteArrayOutputStream(input.length)
+    var i = 0
+    while (i < input.length) {
+        val ch = input[i]
+        if (ch == '+' && plusAsSpace) {
+            out.write(' '.code)
+            i++
+        } else if (ch == '%' && i + 2 < input.length) {
+            val hi = Character.digit(input[i + 1], 16)
+            val lo = Character.digit(input[i + 2], 16)
+            if (hi >= 0 && lo >= 0) {
+                out.write((hi shl 4) or lo)
+                i += 3
+            } else {
+                out.write(ch.code)
+                i++
+            }
+        } else {
+            val bytes = ch.toString().toByteArray(Charsets.UTF_8)
+            out.write(bytes)
+            i++
+        }
+    }
+    return String(out.toByteArray(), Charsets.UTF_8)
 }
 
 private fun JSONObject.extraObject(): JSONObject = when (val value = opt("extra")) {
@@ -133,6 +333,12 @@ fun TsubasaBean.engineConfigJson(resolvedServers: List<String>): String {
     if (!json.has("reorder")) json.put("reorder", true)
     if (!json.has("keepaliveSeconds")) json.put("keepaliveSeconds", 15)
     if (!json.has("hopSeconds")) json.put("hopSeconds", 0)
+    if (!json.has("streamsUdp")) json.put("streamsUdp", true)
+    // v1.312.25 约束：启用 QUIC look 时强制关闭 obfs，并默认开启空闲 rests 休眠
+    if (json.optString("look").equals("quic", ignoreCase = true)) {
+        json.put("obfs", false)
+        if (!json.has("rests")) json.put("rests", true)
+    }
     return json.toString()
 }
 

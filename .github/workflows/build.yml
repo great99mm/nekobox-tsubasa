@@ -3,30 +3,140 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish GitHub Release for this build'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+      release_tag:
+        description: 'Release tag (default: v<VERSION_NAME>)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-      - name: fixelf tsubasa engine so
+
+      - name: Install Go 1.27.5
         run: |
-          cd /tmp && rm -rf aar && mkdir aar && cd aar
-          unzip -q "$GITHUB_WORKSPACE/app/libs/tsubasa-engine.aar"
-          python3 "$GITHUB_WORKSPACE/tools/fixelf.py" jni/arm64-v8a/libtsubasajni.so
-          zip -q -r "$GITHUB_WORKSPACE/app/libs/tsubasa-engine.aar" . -x ''
-          unzip -l "$GITHUB_WORKSPACE/app/libs/tsubasa-engine.aar"
-      - name: build arm64 release
+          set -euo pipefail
+          curl -fsSL https://go.dev/dl/go1.27.5.linux-amd64.tar.gz -o /tmp/go1.27.5.tar.gz
+          sudo rm -rf /usr/local/go
+          sudo tar -C /usr/local -xzf /tmp/go1.27.5.tar.gz
+          echo "/usr/local/go/bin" >> "$GITHUB_PATH"
+          /usr/local/go/bin/go version
+
+      - name: Cache Go modules
+        uses: actions/cache@v4
+        with:
+          path: ~/go/pkg/mod
+          key: ${{ runner.os }}-go-tsubasa-${{ hashFiles('tsubasa-android/go.sum') }}
+          restore-keys: |
+            ${{ runner.os }}-go-tsubasa-
+
+      - name: Run tsubasa-android Go unit & v312.25 E2E tests
+        working-directory: tsubasa-android
+        run: go test -v -count=1 ./...
+
+      - name: Build tsubasa-engine.aar from source (ARM64 JNI)
+        run: |
+          chmod +x tsubasa-android/build-aar.sh
+          ./tsubasa-android/build-aar.sh app/libs/tsubasa-engine.aar
+
+      - name: Decode release signing keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          TSUBASA_KEYSTORE_B64: ${{ secrets.TSUBASA_KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+          ALIAS_NAME: ${{ secrets.ALIAS_NAME }}
+          ALIAS_PASS: ${{ secrets.ALIAS_PASS }}
+        run: |
+          set -euo pipefail
+          KS_B64="${KEYSTORE_BASE64:-$TSUBASA_KEYSTORE_B64}"
+          if [ -z "$KS_B64" ] || [ -z "$KEYSTORE_PASS" ] || [ -z "$ALIAS_NAME" ] || [ -z "$ALIAS_PASS" ]; then
+            echo "ERROR: Missing signing secrets (KEYSTORE_BASE64/KEYSTORE_PASS/ALIAS_NAME/ALIAS_PASS)" >&2
+            exit 1
+          fi
+          printf '%s' "$KS_B64" | base64 -d > release.keystore
+          keytool -list -keystore release.keystore -storepass "$KEYSTORE_PASS" -alias "$ALIAS_NAME" >/dev/null
+          echo "Verified release.keystore alias=$ALIAS_NAME"
+
+      - name: Build signed ARM64 OSS Release APK
+        env:
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+          ALIAS_NAME: ${{ secrets.ALIAS_NAME }}
+          ALIAS_PASS: ${{ secrets.ALIAS_PASS }}
         run: ./gradlew :app:assembleOssRelease --no-daemon
-      - name: collect apk
+
+      - name: Collect and verify ARM64 APK signature & JNI libraries
         run: |
+          set -euo pipefail
           mkdir -p out
           find app/build/outputs/apk -name '*arm64-v8a*.apk' -exec cp {} out/ \;
           ls -la out
-      - uses: actions/upload-artifact@v4
+          APK="$(ls -1 out/*arm64-v8a*.apk | head -n 1)"
+          echo "Verifying APK: $APK"
+
+          APKSIGNER="$(ls -1 "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)"
+          "$APKSIGNER" verify --verbose --print-certs "$APK"
+
+          echo "Checking APK native libraries..."
+          unzip -l "$APK" | grep -E "lib/arm64-v8a/lib(tsubasajni|gojni)\.so"
+          unzip -l "$APK" | grep -q "lib/arm64-v8a/libtsubasajni.so"
+          unzip -l "$APK" | grep -q "lib/arm64-v8a/libgojni.so"
+
+          TMP_VERIFY="$(mktemp -d)"
+          unzip -q -j "$APK" lib/arm64-v8a/libtsubasajni.so -d "$TMP_VERIFY"
+          SO="$TMP_VERIFY/libtsubasajni.so"
+          readelf --dyn-syms -W "$SO" | grep -E "JNI_OnLoad|Java_com_tsubasa_android_engine_Engine_(start|stop)|tsubasaSupportsCap312"
+          strings "$SO" | grep -q "312.25"
+          strings "$SO" | grep -q "Cap312"
+          echo "APK verification passed: valid signature, dual .so intact, 312.25 & Cap312 verified."
+          rm -rf "$TMP_VERIFY"
+
+      - name: Upload ARM64 APK artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: nekobox-arm64
+          name: nekobox-tsubasa-312.25-arm64
           path: out/*.apk
+
+      - name: Upload tsubasa-engine.aar artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tsubasa-engine-312.25-aar
+          path: app/libs/tsubasa-engine.aar
+
+      - name: Publish GitHub Release (optional)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VER_NAME="$(grep '^VERSION_NAME=' nb4a.properties | cut -d= -f2)"
+          TAG="${{ inputs.release_tag }}"
+          TAG="${TAG:-v${VER_NAME}}"
+          APK="$(ls -1 out/*arm64-v8a*.apk | head -n 1)"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" --clobber
+          else
+            gh release create "$TAG" "$APK" \
+              --title "NekoBox Tsubasa ${VER_NAME}" \
+              --notes "Built from source with AFK-in-RL/tsubasa v1.312.25 (Cap312 streams + datagrams + QUIC look)."
+          fi

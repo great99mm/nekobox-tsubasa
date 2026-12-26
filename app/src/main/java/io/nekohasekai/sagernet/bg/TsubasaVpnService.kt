@@ -111,9 +111,21 @@ class TsubasaVpnService : VpnService() {
             append(" obfsPrefix=")
             append(when (c.optString("obfsPrefix")) {
                 "none" -> "none"
+                "tls" -> "tls"
                 "" -> "empty/absent"
                 else -> "custom"
             })
+            append(" look=")
+            append(when (c.optString("look")) {
+                "quic" -> "quic"
+                "tls" -> "tls"
+                "" -> "none"
+                else -> "other"
+            })
+            append(" streamsUdp=")
+            append(c.opt("streamsUdp") as? Boolean ?: "absent/nonboolean")
+            append(" rests=")
+            append(c.opt("rests") as? Boolean ?: "absent/nonboolean")
         }
     }
 
