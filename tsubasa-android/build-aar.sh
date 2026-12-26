@@ -5,6 +5,10 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODULE_DIR="$ROOT_DIR/tsubasa-android"
 OUT_AAR="${1:-$ROOT_DIR/app/libs/tsubasa-engine.aar}"
+case "$OUT_AAR" in
+    /*) ;;
+    *) OUT_AAR="$(pwd)/$OUT_AAR" ;;
+esac
 TSUBASA_VERSION="312.25"
 
 # 自动定位 Android NDK 中的 arm64 clang 交叉编译器（优先 API 26，匹配 app minSdk=26）。
