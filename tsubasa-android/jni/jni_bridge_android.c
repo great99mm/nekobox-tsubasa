@@ -1,3 +1,5 @@
+//go:build android
+
 #ifdef __ANDROID__
 #include "jni_bridge.h"
 #include "_cgo_export.h"
