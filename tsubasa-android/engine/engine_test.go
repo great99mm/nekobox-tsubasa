@@ -29,7 +29,7 @@ import (
 	"github.com/sagernet/gvisor/pkg/tcpip/transport/udp"
 )
 
-func TestParseConfigDefaultsAndV312Fields(t *testing.T) {
+func TestParseConfigDefaultsAndV313Fields(t *testing.T) {
 	raw := `{
 		"name": "tokyo-1",
 		"servers": ["203.0.113.10:15300"],
@@ -38,6 +38,7 @@ func TestParseConfigDefaultsAndV312Fields(t *testing.T) {
 		"obfsPrefix": "tls",
 		"look": "quic",
 		"sni": "www.example.com",
+		"hello": "browser",
 		"also": "203.0.113.11,[2001:db8::1]:15301",
 		"portRange": "30000-30010",
 		"portHopSeconds": 3
@@ -66,6 +67,9 @@ func TestParseConfigDefaultsAndV312Fields(t *testing.T) {
 	if parsed.SNI != "www.example.com" {
 		t.Fatalf("unexpected sni: %q", parsed.SNI)
 	}
+	if parsed.Hello != "browser" || !parsed.TwoKeys {
+		t.Fatalf("expected hello=browser and twoKeys=true, got hello=%q twoKeys=%v", parsed.Hello, parsed.TwoKeys)
+	}
 	if len(parsed.Also) != 2 || parsed.Also[0] != netip.MustParseAddrPort("203.0.113.11:0") || parsed.Also[1] != netip.MustParseAddrPort("[2001:db8::1]:15301") {
 		t.Fatalf("unexpected also: %v", parsed.Also)
 	}
@@ -76,7 +80,7 @@ func TestParseConfigDefaultsAndV312Fields(t *testing.T) {
 		t.Fatalf("expected portHopSeconds clamped to 5, got %d", parsed.PortHopSeconds)
 	}
 
-	// 验证最终 relay.Config 能够通过 v1.312.25 Validate()。
+	// 验证最终 relay.Config 能够通过 v313.05 Validate() 并正确接入 TwoKeys / Hellos。
 	psk := make([]byte, crypto.PSKSize)
 	relayCfg, err := parsed.BuildRelayConfig(psk)
 	if err != nil {
@@ -85,6 +89,72 @@ func TestParseConfigDefaultsAndV312Fields(t *testing.T) {
 	if relayCfg.Look != "quic" || relayCfg.LookName != "www.example.com" || relayCfg.Obfs || !relayCfg.Rests {
 		t.Fatalf("unexpected relayCfg look settings: look=%q name=%q obfs=%v rests=%v",
 			relayCfg.Look, relayCfg.LookName, relayCfg.Obfs, relayCfg.Rests)
+	}
+	if !relayCfg.TwoKeys || relayCfg.Hellos == nil {
+		t.Fatalf("expected TwoKeys=true and shared Hellos set, got twoKeys=%v hellos=%v", relayCfg.TwoKeys, relayCfg.Hellos)
+	}
+}
+
+func TestParseConfigObfsPrefixAndHelloCompat(t *testing.T) {
+	// 未显式指定 obfsPrefix 时保持 ""，让 v313.05 UDP 使用 ModePlain（无 17 03 03 头）。
+	parsedDefault, err := ParseConfig(`{"servers":["127.0.0.1:15300"],"password":"pw","obfs":true,"hello":"future-mode"}`)
+	if err != nil {
+		t.Fatalf("ParseConfig default obfsPrefix failed: %v", err)
+	}
+	if parsedDefault.ObfsPrefix != "" {
+		t.Fatalf("expected empty obfsPrefix by default, got %q", parsedDefault.ObfsPrefix)
+	}
+	if parsedDefault.Hello != "future-mode" || parsedDefault.TwoKeys {
+		t.Fatalf("expected unknown hello tolerated with twoKeys=false, got hello=%q twoKeys=%v", parsedDefault.Hello, parsedDefault.TwoKeys)
+	}
+
+	// 旧配置显式传入 obfsPrefix="tls" 保持向后兼容不报错。
+	parsedTLS, err := ParseConfig(`{"servers":["127.0.0.1:15300"],"password":"pw","obfs":true,"obfsPrefix":"tls"}`)
+	if err != nil {
+		t.Fatalf("ParseConfig legacy tls obfsPrefix failed: %v", err)
+	}
+	if parsedTLS.ObfsPrefix != "tls" {
+		t.Fatalf("expected obfsPrefix=tls preserved, got %q", parsedTLS.ObfsPrefix)
+	}
+	if _, err := parsedTLS.BuildRelayConfig(make([]byte, crypto.PSKSize)); err != nil {
+		t.Fatalf("BuildRelayConfig legacy tls obfsPrefix failed: %v", err)
+	}
+}
+
+func TestV313CapabilitiesAndStartErrorLogging(t *testing.T) {
+	if !SupportsCap312() {
+		t.Fatalf("expected SupportsCap312() == true")
+	}
+	if !SupportsV313Caps() {
+		t.Fatalf("expected SupportsV313Caps() == true")
+	}
+	summary := VersionSummary()
+	if !strings.Contains(summary, "313.05") || !strings.Contains(summary, "Cap312=true") || !strings.Contains(summary, "Cap313=true") {
+		t.Fatalf("unexpected VersionSummary: %q", summary)
+	}
+
+	// 验证 Start() 在配置解析失败时会先通过 Events.OnLog 输出错误详情。
+	ev1 := newRecordingEvents()
+	if err := Start(`{"servers":["127.0.0.1:15300"],"password":"pw","look":"quic"}`, -1, nil, ev1); err == nil {
+		t.Fatalf("expected Start error for missing sni")
+	}
+	ev1.mu.Lock()
+	logs1 := strings.Join(ev1.logs, "\n")
+	ev1.mu.Unlock()
+	if !strings.Contains(logs1, "error: invalid config:") || !strings.Contains(logs1, "requires sni") {
+		t.Fatalf("expected detailed config error logged via OnLog, got:\n%s", logs1)
+	}
+
+	// 验证 Start() 在 tunFd 非法时会先通过 Events.OnLog 输出错误详情。
+	ev2 := newRecordingEvents()
+	if err := Start(`{"servers":["127.0.0.1:15300"],"password":"pw"}`, -1, nil, ev2); err == nil {
+		t.Fatalf("expected Start error for negative tunFd")
+	}
+	ev2.mu.Lock()
+	logs2 := strings.Join(ev2.logs, "\n")
+	ev2.mu.Unlock()
+	if !strings.Contains(logs2, "error: open tun fd failed:") {
+		t.Fatalf("expected tun fd error logged via OnLog, got:\n%s", logs2)
 	}
 }
 
@@ -364,10 +434,10 @@ func buildAppStack(t *testing.T, tunDev *memPacketIO) (*stack.Stack, func()) {
 	return s, cleanup
 }
 
-// TestEndToEndV312StreamsAndDatagrams 启动真实的本地 tsubasa v1.312.25 服务端（开启 streams + FEC + obfs），
-// 通过模拟手机应用经 TUN -> gVisor -> Cap312 TCP streams & UDP datagrams 完成全链路数据往返，并验证优雅停机与重启。
-func TestEndToEndV312StreamsAndDatagrams(t *testing.T) {
-	password := "e2e-v312-secret"
+// TestEndToEndV313StreamsAndDatagrams 启动真实的本地 tsubasa v313.05 服务端（开启 streams + FEC + obfs），
+// 通过模拟手机应用经 TUN -> gVisor -> Cap312/v313 TCP streams & UDP datagrams 完成全链路数据往返，并验证优雅停机与重启。
+func TestEndToEndV313StreamsAndDatagrams(t *testing.T) {
+	password := "e2e-v313-secret"
 	psk := crypto.DerivePSK(password)
 
 	// 启动本地 TCP echo 目标服务（模拟公网 TCP 目标）。
@@ -406,7 +476,7 @@ func TestEndToEndV312StreamsAndDatagrams(t *testing.T) {
 		}
 	}()
 
-	// 启动本地 tsubasa v1.312.25 服务端，开启 Streams + FEC + Obfs，并重写 Dial 指向本地回环 echo 服务。
+	// 启动本地 tsubasa v313.05 服务端，开启 Streams + FEC + Obfs，并重写 Dial 指向本地回环 echo 服务。
 	srvConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatalf("listen tsubasa server: %v", err)
@@ -450,13 +520,13 @@ func TestEndToEndV312StreamsAndDatagrams(t *testing.T) {
 	// 连续跑两轮 Start -> 通信 -> Stop，验证多次重启无崩溃、无阻塞。
 	for round := 1; round <= 2; round++ {
 		rawCfg := `{
-			"name": "local-v312",
+			"name": "local-v313",
 			"servers": ["` + srvConn.LocalAddr().String() + `"],
 			"password": "` + password + `",
 			"fec": true,
 			"harq": true,
 			"obfs": true,
-			"obfsPrefix": "tls",
+			"obfsPrefix": "none",
 			"paths": 2,
 			"calibrate": false,
 			"pmtu": false,
@@ -513,7 +583,7 @@ func TestEndToEndV312StreamsAndDatagrams(t *testing.T) {
 				Stop()
 				t.Fatalf("TCP dial through TUN -> v312 stream failed: %v", err)
 			}
-			wantTCP := []byte("hello-tsubasa-v312.25-cap312-stream")
+			wantTCP := []byte("hello-tsubasa-v313.05-cap312-stream")
 			if _, err := tcpConn.Write(wantTCP); err != nil {
 				_ = tcpConn.Close()
 				cleanupApp()
@@ -546,7 +616,7 @@ func TestEndToEndV312StreamsAndDatagrams(t *testing.T) {
 				Stop()
 				t.Fatalf("UDP dial through TUN -> v312 datagram failed: %v", err)
 			}
-			wantUDP := []byte("hello-tsubasa-v312.25-datagram")
+			wantUDP := []byte("hello-tsubasa-v313.05-datagram")
 			if _, err := udpConn.Write(wantUDP); err != nil {
 				_ = udpConn.Close()
 				cleanupApp()
@@ -602,8 +672,8 @@ func TestEndToEndV312StreamsAndDatagrams(t *testing.T) {
 		if len(states) < 3 || states[0] != "connecting" || states[len(states)-1] != "stopped" {
 			t.Fatalf("round %d unexpected states lifecycle: %v", round, states)
 		}
-		if !strings.Contains(allLogs, "312.25") || !strings.Contains(allLogs, "Cap312") || !strings.Contains(allLogs, "the exit takes streams") {
-			t.Fatalf("round %d missing expected v312.25 diagnostic logs:\n%s", round, allLogs)
+		if !strings.Contains(allLogs, "313.05") || !strings.Contains(allLogs, "Cap312") || !strings.Contains(allLogs, "Cap313") || !strings.Contains(allLogs, "the exit takes streams") {
+			t.Fatalf("round %d missing expected v313.05 diagnostic logs:\n%s", round, allLogs)
 		}
 	}
 }

@@ -32,7 +32,7 @@ fun parseTsubasa(link: String): TsubasaBean {
 
 /**
  * 解析官方 tsubasa-tun -link / subscribe 格式：
- * tsubasa://PASSWORD@HOST:PORT?obfs=tls&look=quic&sni=...&ip=...&also=...#NAME
+ * tsubasa://PASSWORD@HOST:PORT?obfs=tls&look=quic&sni=...&hello=browser&ip=...&also=...#NAME
  */
 private fun parseTsubasaStandardUri(raw: String): TsubasaBean {
     val withoutScheme = raw.removePrefix("tsubasa://")
@@ -107,8 +107,10 @@ private fun parseTsubasaStandardUri(raw: String): TsubasaBean {
             obfsPrefix = "none"
         }
         "tls" -> {
+            // 与官方 v313.05 反指纹策略对齐：链接中的 obfs=tls 仅表示开启混淆，
+            // UDP 传输不再发送固定 17 03 03 TLS 魔数前缀。
             obfsEnabled = true
-            obfsPrefix = "tls"
+            obfsPrefix = "none"
         }
         "true", "1" -> {
             obfsEnabled = true
@@ -117,6 +119,7 @@ private fun parseTsubasaStandardUri(raw: String): TsubasaBean {
         else -> throw IllegalArgumentException("tsubasa link bad obfs: $rawObfs")
     }
 
+    val hello = params["hello"].orEmpty().trim().lowercase()
     var sni = params["sni"].orEmpty().trim()
     when (look) {
         "" -> sni = ""
@@ -136,6 +139,9 @@ private fun parseTsubasaStandardUri(raw: String): TsubasaBean {
         if (look == "quic") {
             extra.put("rests", true)
         }
+    }
+    if (hello.isNotEmpty()) {
+        extra.put("hello", hello)
     }
 
     val also = params["also"].orEmpty().trim()

@@ -96,4 +96,4 @@ curl -fsSL https://raw.githubusercontent.com/3915610/tsubasa/main/deploy/install
 
 请到 [客户端 Issues](https://github.com/3915610/nekobox-tsubasa/issues) 提交问题，注明版本、端口模式和相关日志片段。请勿公开真实节点地址、密码或完整导入链接。
 
-许可证：客户端采用 GPL-3.0；Tsubasa 引擎采用 PolyForm Noncommercial，商用需另获授权。
+许可证：客户端采用 GPL-3.0；Tsubasa 引擎采用 PolyForm Noncommercial 1.0.0，商用需另获授权。引擎许可证全文与 Required Notice 见 [licenses/tsubasa/LICENSE](licenses/tsubasa/LICENSE) 与 [licenses/tsubasa/NOTICE](licenses/tsubasa/NOTICE)，APK 内 `assets/licenses/tsubasa/` 亦含同样两份文件。

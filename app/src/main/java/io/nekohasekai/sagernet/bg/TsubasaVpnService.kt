@@ -105,6 +105,8 @@ class TsubasaVpnService : VpnService() {
             append(when (c.optString("transport")) {
                 "udp" -> "udp"
                 "tcp" -> "tcp"
+                "faketcp" -> "faketcp"
+                "auto", "faketcp-auto" -> "auto"
                 "" -> "absent"
                 else -> "other"
             })
@@ -119,6 +121,12 @@ class TsubasaVpnService : VpnService() {
             append(when (c.optString("look")) {
                 "quic" -> "quic"
                 "tls" -> "tls"
+                "" -> "none"
+                else -> "other"
+            })
+            append(" hello=")
+            append(when (c.optString("hello").lowercase()) {
+                "browser" -> "browser"
                 "" -> "none"
                 else -> "other"
             })

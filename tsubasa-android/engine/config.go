@@ -17,10 +17,14 @@ import (
 )
 
 // EngineVersion 标识当前 Android 引擎适配的 Tsubasa 官方核心版本。
-const EngineVersion = "312.25"
+const EngineVersion = "313.05"
+
+// sharedHellos 在同一 VPN 进程生命周期内记忆各服务端是否支持浏览器格式 QUIC Hello（CapTwoKeys），
+// 避免节点重连时重复发送兼容探测包。
+var sharedHellos = &relay.Hellos{}
 
 // Config 对应 NekoBox 通过 Engine.start 传入的 JSON 配置结构。
-// 同时完整兼容旧版 nekobox-tsubasa 字段以及 v1.312.25 新增字段。
+// 同时完整兼容旧版 nekobox-tsubasa 字段以及 v312.25 / v313.05 新增字段。
 type Config struct {
 	Name             string   `json:"name"`
 	Servers          []string `json:"servers"`
@@ -48,10 +52,11 @@ type Config struct {
 	PortRange        string   `json:"portRange"`
 	PortHopSeconds   int      `json:"portHopSeconds"`
 
-	// v1.312.25 新增字段
+	// v1.312.25 / v313.05 新增字段
 	Look       string `json:"look"`
 	SNI        string `json:"sni"`
 	LookName   string `json:"lookName"` // sni 的兼容别名
+	Hello      string `json:"hello"`    // v313.05：如 "browser" 表示服务端支持 CapTwoKeys 浏览器 Hello
 	Also       string `json:"also"`
 	Rests      *bool  `json:"rests"`
 	StreamsTCP *bool  `json:"streamsTcp"`
@@ -96,6 +101,8 @@ type ParsedConfig struct {
 	ObfsPrefix     string
 	Look           string
 	SNI            string
+	Hello          string
+	TwoKeys        bool
 	Rests          bool
 	Paths          int
 	Transport      string
@@ -124,7 +131,7 @@ func ParseConfig(rawJSON string) (*ParsedConfig, error) {
 	return cfg.Normalize()
 }
 
-// Normalize 补齐默认值、处理 v1.312.25 约束并校验所有字段。
+// Normalize 补齐默认值、处理 v313.05 约束并校验所有字段。
 func (c Config) Normalize() (*ParsedConfig, error) {
 	if len(c.Servers) == 0 {
 		return nil, errors.New("tsubasa config: at least one server is required")
@@ -183,17 +190,20 @@ func (c Config) Normalize() (*ParsedConfig, error) {
 	if sni == "" {
 		sni = strings.TrimSpace(c.LookName)
 	}
+	hello := strings.ToLower(strings.TrimSpace(c.Hello))
+	twoKeys := hello == "browser"
 	obfs := c.Obfs
 	obfsPrefix := strings.ToLower(strings.TrimSpace(c.ObfsPrefix))
+	// 遵循 v313.05 反指纹策略：未显式指定时保持 "" / "none"，
+	// 让底层 obfsMode() 在 UDP 上使用无固定 17 03 03 头的 ModePlain，faketcp 自动使用 ModeTLS；
+	// 显式传入 "tls" 时仍保持向后兼容不报错。
 	switch obfsPrefix {
-	case "", "none":
-		obfsPrefix = "none"
-	case "tls":
+	case "", "none", "tls":
 	default:
 		return nil, fmt.Errorf("tsubasa config: invalid obfsPrefix %q", c.ObfsPrefix)
 	}
 
-	// 遵循 v1.312.25 relay.Config.Validate() 规则：
+	// 遵循 v313.05 relay.Config.Validate() 规则：
 	// 1. look="quic" 或 "tls" 与 obfs 互斥，启用 look 时自动关闭 obfs；
 	// 2. look 为空时必须清空 LookName，否则校验报错；
 	// 3. 启用 look 时必须提供 sni（LookName）。
@@ -298,6 +308,8 @@ func (c Config) Normalize() (*ParsedConfig, error) {
 		ObfsPrefix:     obfsPrefix,
 		Look:           look,
 		SNI:            sni,
+		Hello:          hello,
+		TwoKeys:        twoKeys,
 		Rests:          rests,
 		Paths:          paths,
 		Transport:      transport,
@@ -315,7 +327,7 @@ func (c Config) Normalize() (*ParsedConfig, error) {
 	}, nil
 }
 
-// BuildRelayConfig 将解析后的配置转换为 tsubasa v1.312.25 的 relay.Config。
+// BuildRelayConfig 将解析后的配置转换为 tsubasa v313.05 的 relay.Config。
 // PSK 派生耗时且需短暂内存，放在此处统一完成并校验配置合法性。
 func (p *ParsedConfig) BuildRelayConfig(psk []byte) (relay.Config, error) {
 	if len(psk) == 0 {
@@ -327,6 +339,7 @@ func (p *ParsedConfig) BuildRelayConfig(psk []byte) (relay.Config, error) {
 		MaxWire:    p.WireMTU,
 		Policy:     sizing.Auto,
 		Calibrate:  p.Calibrate,
+		Hellos:     sharedHellos,
 		FEC: relay.FECConfig{
 			Enabled:        p.FEC,
 			MaxGen:         p.FECGen,
@@ -338,6 +351,7 @@ func (p *ParsedConfig) BuildRelayConfig(psk []byte) (relay.Config, error) {
 		ObfsPrefix: p.ObfsPrefix,
 		Look:       p.Look,
 		LookName:   p.SNI,
+		TwoKeys:    p.TwoKeys,
 		Also:       p.Also,
 		Transport:  p.Transport,
 		Reorder:    p.Reorder,

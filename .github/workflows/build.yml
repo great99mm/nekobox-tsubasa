@@ -51,7 +51,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-go-tsubasa-
 
-      - name: Run tsubasa-android Go unit & v312.25 E2E tests
+      - name: Run tsubasa-android Go unit & v313.05 E2E tests
         working-directory: tsubasa-android
         run: go test -v -count=1 ./...
 
@@ -105,22 +105,23 @@ jobs:
           TMP_VERIFY="$(mktemp -d)"
           unzip -q -j "$APK" lib/arm64-v8a/libtsubasajni.so -d "$TMP_VERIFY"
           SO="$TMP_VERIFY/libtsubasajni.so"
-          readelf --dyn-syms -W "$SO" | grep -E "JNI_OnLoad|Java_com_tsubasa_android_engine_Engine_(start|stop)|tsubasaSupportsCap312"
-          strings "$SO" | grep -q "312.25"
+          readelf --dyn-syms -W "$SO" | grep -E "JNI_OnLoad|Java_com_tsubasa_android_engine_Engine_(start|stop)|tsubasaSupportsCap312|tsubasaSupportsV313"
+          strings "$SO" | grep -q "313.05"
           strings "$SO" | grep -q "Cap312"
-          echo "APK verification passed: valid signature, dual .so intact, 312.25 & Cap312 verified."
+          strings "$SO" | grep -q "Cap313"
+          echo "APK verification passed: valid signature, dual .so intact, 313.05, Cap312 & Cap313 verified."
           rm -rf "$TMP_VERIFY"
 
       - name: Upload ARM64 APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: nekobox-tsubasa-312.25-arm64
+          name: nekobox-tsubasa-313.05-arm64
           path: out/*.apk
 
       - name: Upload tsubasa-engine.aar artifact
         uses: actions/upload-artifact@v4
         with:
-          name: tsubasa-engine-312.25-aar
+          name: tsubasa-engine-313.05-aar
           path: app/libs/tsubasa-engine.aar
 
       - name: Publish GitHub Release (optional)
@@ -138,5 +139,5 @@ jobs:
           else
             gh release create "$TAG" "$APK" \
               --title "NekoBox Tsubasa ${VER_NAME}" \
-              --notes "Built from source with AFK-in-RL/tsubasa v1.312.25 (Cap312 streams + datagrams + QUIC look)."
+              --notes "Built from source with AFK-in-RL/tsubasa v313.05 (1-RTT browser hello, Cap312/v313 streams + datagrams + QUIC look)."
           fi

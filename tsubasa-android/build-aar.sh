@@ -9,7 +9,7 @@ case "$OUT_AAR" in
     /*) ;;
     *) OUT_AAR="$(pwd)/$OUT_AAR" ;;
 esac
-TSUBASA_VERSION="312.25"
+TSUBASA_VERSION="313.05"
 
 # 自动定位 Android NDK 中的 arm64 clang 交叉编译器（优先 API 26，匹配 app minSdk=26）。
 find_ndk_root() {
@@ -79,7 +79,7 @@ SO_PATH="$AAR_DIR/jni/arm64-v8a/libtsubasajni.so"
 READELF_BIN="$(command -v readelf || echo "$TOOLCHAIN_BIN/llvm-readelf")"
 echo "Verifying JNI exports in $SO_PATH ..."
 DYNSYMS="$("$READELF_BIN" --dyn-syms -W "$SO_PATH")"
-for sym in JNI_OnLoad Java_com_tsubasa_android_engine_Engine_start Java_com_tsubasa_android_engine_Engine_stop tsubasaSupportsCap312; do
+for sym in JNI_OnLoad Java_com_tsubasa_android_engine_Engine_start Java_com_tsubasa_android_engine_Engine_stop tsubasaSupportsCap312 tsubasaSupportsV313; do
     if ! grep -q "$sym" <<< "$DYNSYMS"; then
         echo "ERROR: missing exported symbol $sym in $SO_PATH" >&2
         exit 1
@@ -87,15 +87,19 @@ for sym in JNI_OnLoad Java_com_tsubasa_android_engine_Engine_start Java_com_tsub
     echo "  OK symbol: $sym"
 done
 
-if ! strings "$SO_PATH" | grep -q "312.25"; then
-    echo "ERROR: version marker 312.25 not found in $SO_PATH" >&2
+if ! strings "$SO_PATH" | grep -q "313.05"; then
+    echo "ERROR: version marker 313.05 not found in $SO_PATH" >&2
     exit 1
 fi
 if ! strings "$SO_PATH" | grep -q "Cap312"; then
     echo "ERROR: Cap312 marker not found in $SO_PATH" >&2
     exit 1
 fi
-echo "  OK strings: 312.25 and Cap312 verified"
+if ! strings "$SO_PATH" | grep -q "Cap313"; then
+    echo "ERROR: Cap313 marker not found in $SO_PATH" >&2
+    exit 1
+fi
+echo "  OK strings: 313.05, Cap312 and Cap313 verified"
 
 # 3. 编译 3 个极简 Java 接口类并打包 classes.jar（Java 8 字节码兼容项目配置）。
 javac --release 8 -encoding UTF-8 -d "$CLASSES_DIR" \

@@ -13,6 +13,7 @@ import io.nekohasekai.sagernet.database.DataStore
 import io.nekohasekai.sagernet.database.preference.EditTextPreferenceModifiers
 import io.nekohasekai.sagernet.fmt.tsubasa.TsubasaBean
 import io.nekohasekai.sagernet.fmt.tsubasa.TsubasaPortInput
+import io.nekohasekai.sagernet.ktx.onMainDispatcher
 import moe.matsuri.nb4a.ui.SimpleMenuPreference
 import org.json.JSONObject
 
@@ -64,7 +65,7 @@ class TsubasaSettingsActivity : ProfileSettingsActivity<TsubasaBean>() {
         val sni = DataStore.profileCacheStore.getString("tsubasaSni").orEmpty().trim()
         extraObj.put("obfsPrefix", obfsPrefix)
         if (look == "quic") {
-            // 与 v1.312.25 协议一致：启用 QUIC look 时自动关闭 obfs，避免配置冲突
+            // 与 v313.05 协议一致：启用 QUIC look 时自动关闭 obfs，避免配置冲突
             obfs = false
             extraObj.put("look", "quic")
             if (sni.isNotEmpty()) extraObj.put("sni", sni) else extraObj.remove("sni")
@@ -81,6 +82,22 @@ class TsubasaSettingsActivity : ProfileSettingsActivity<TsubasaBean>() {
         portHopSeconds = TsubasaPortInput.hopSeconds(
             DataStore.profileCacheStore.getString("tsubasaPortHopSeconds"),
         )
+    }
+
+    override suspend fun saveAndExit() {
+        val look = DataStore.profileCacheStore.getString("tsubasaLook").orEmpty().trim().lowercase()
+        val sni = DataStore.profileCacheStore.getString("tsubasaSni").orEmpty().trim()
+        if (look == "quic" && sni.isEmpty()) {
+            onMainDispatcher {
+                Toast.makeText(
+                    this@TsubasaSettingsActivity,
+                    "Look=quic requires a directly reachable HTTP/3 domain in SNI (avoid blocked domains).",
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+            return
+        }
+        super.saveAndExit()
     }
 
     override fun PreferenceFragmentCompat.createPreferences(
@@ -129,9 +146,22 @@ class TsubasaSettingsActivity : ProfileSettingsActivity<TsubasaBean>() {
         }
         val obfsPreference = findPreference<SwitchPreference>("tsubasaObfs")!!
         val lookPreference = findPreference<SimpleMenuPreference>("tsubasaLook")!!
+        val sniPreference = findPreference<EditTextPreference>("tsubasaSni")!!.apply {
+            dialogMessage = "Required when Look=quic. Enter a directly reachable HTTP/3 domain " +
+                "(avoid blocked or unreachable sites)."
+        }
         lookPreference.setOnPreferenceChangeListener { _, newValue ->
-            if (newValue == "quic" && obfsPreference.isChecked) {
-                obfsPreference.isChecked = false
+            if (newValue == "quic") {
+                if (obfsPreference.isChecked) {
+                    obfsPreference.isChecked = false
+                }
+                if (sniPreference.text.isNullOrBlank()) {
+                    Toast.makeText(
+                        this@TsubasaSettingsActivity,
+                        "Please enter a directly reachable HTTP/3 domain in SNI before saving.",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
             }
             true
         }

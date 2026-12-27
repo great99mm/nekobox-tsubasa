@@ -30,14 +30,24 @@ type Events interface {
 	OnState(state string)
 }
 
-// SupportsCap312 明确引用并声明对 Tsubasa v1.312.25 Cap312 协议能力的支持。
+// SupportsCap312 明确引用并声明对 Tsubasa Cap312 协议能力的支持。
 func SupportsCap312() bool {
 	return crypto.Cap312 != 0
 }
 
-// VersionSummary 返回带核心版本与 Cap312 协议标记的版本描述。
+// v313Caps 汇总 Tsubasa v313.05 新增的核心能力位（1-RTT 浏览器 Hello、休眠保活、
+// 数据报直通隧道包、TCP 分段兼容及精准探测回报）。
+const v313Caps = crypto.CapTwoKeys | crypto.CapWaits | crypto.CapDatagramPacket | crypto.CapAnyCut | crypto.CapProbed
+
+// SupportsV313Caps 校验当前编译的核心依赖是否完整宣告 v313.05 能力位。
+func SupportsV313Caps() bool {
+	return crypto.Capabilities&v313Caps == v313Caps
+}
+
+// VersionSummary 返回带核心版本、Cap312 及 v313.05 能力标记的版本描述。
 func VersionSummary() string {
-	return fmt.Sprintf("tsubasa-android v1.%s (Cap312=%v; %s)", EngineVersion, SupportsCap312(), version.String("tsubasa-android"))
+	return fmt.Sprintf("tsubasa-android v1.%s (Cap312=%v Cap313=%v; %s)",
+		EngineVersion, SupportsCap312(), SupportsV313Caps(), version.String("tsubasa-android"))
 }
 
 // globalManager 管理单进程内引擎运行生命周期，保证 Start -> Stop -> Start 可安全重复执行。
@@ -55,8 +65,11 @@ var manager globalManager
 
 // Start 接管 Android 传入的 tunFd 并阻塞运行 Tsubasa 隧道，直到 Stop() 被调用或发生致命错误。
 func Start(configJSON string, tunFd int64, protector Protector, events Events) error {
+	emitter := newEventEmitter(events)
 	parsed, err := ParseConfig(configJSON)
 	if err != nil {
+		// 先向 Android 日志侧输出脱敏后的具体配置错误，避免仅看到泛化的 RuntimeException。
+		emitter.log(fmt.Sprintf("error: invalid config: %s", sanitizeErrorText(err)))
 		// 即使配置解析失败，也要关闭已移交所有权的 tunFd，避免 fd 泄漏。
 		if tunFd >= 0 {
 			if dev, ferr := newFDPacketIO(int(tunFd)); ferr == nil {
@@ -67,6 +80,7 @@ func Start(configJSON string, tunFd int64, protector Protector, events Events) e
 	}
 	dev, err := newFDPacketIO(int(tunFd))
 	if err != nil {
+		emitter.log(fmt.Sprintf("error: open tun fd failed: %s", sanitizeErrorText(err)))
 		return err
 	}
 	return RunWithPacketIO(parsed, dev, protector, events)
@@ -125,10 +139,17 @@ func RunWithPacketIO(parsed *ParsedConfig, rawDev relay.PacketIO, protector Prot
 
 	emitter.state("connecting")
 	logger := log.New(&lineWriter{emit: emitter.log}, "", 0)
-	logger.Printf("%s starting (transport=%s paths=%d fec=%v harq=%v obfs=%v look=%q streamsTcp=%v streamsUdp=%v)",
-		VersionSummary(), parsed.Transport, parsed.Paths, parsed.FEC, parsed.HARQ, parsed.Obfs, parsed.Look, parsed.StreamsTCP, parsed.StreamsUDP)
+	logger.Printf("%s starting (transport=%s paths=%d fec=%v harq=%v obfs=%v obfsPrefix=%q look=%q twoKeys=%v streamsTcp=%v streamsUdp=%v)",
+		VersionSummary(), parsed.Transport, parsed.Paths, parsed.FEC, parsed.HARQ, parsed.Obfs, parsed.ObfsPrefix, parsed.Look, parsed.TwoKeys, parsed.StreamsTCP, parsed.StreamsUDP)
 
-	// 构建 relay.Config（含 Argon2id PSK 派生与 v1.312.25 参数校验）。
+	// 若用户在非回环 UDP 上显式配置了过时的 obfsPrefix="tls"，输出官方反指纹提醒。
+	if len(parsed.Servers) > 0 {
+		if warn := relay.PrefixWarning(parsed.Transport, parsed.Obfs, parsed.ObfsPrefix, parsed.Look, parsed.Servers[0].String()); warn != "" {
+			logger.Printf("%s", warn)
+		}
+	}
+
+	// 构建 relay.Config（含 Argon2id PSK 派生与 v313.05 参数校验）。
 	relayCfg, err := parsed.BuildRelayConfig(nil)
 	if err != nil {
 		logger.Printf("error: invalid relay config: %v", err)
@@ -188,7 +209,7 @@ func RunWithPacketIO(parsed *ParsedConfig, rawDev relay.PacketIO, protector Prot
 	if parsed.PortRange.Valid() && parsed.PortHopSeconds >= 5 && len(targets) > 1 {
 		logger.Printf("port hop enabled: range=%s interval=%ds targets=%d", parsed.PortRange.String(), parsed.PortHopSeconds, len(targets))
 	} else if parsed.PortRange.Valid() {
-		logger.Printf("port range configured (%s) with portHopSeconds=0; native v312.25 port exploration active", parsed.PortRange.String())
+		logger.Printf("port range configured (%s) with portHopSeconds=0; native v313.05 port exploration active", parsed.PortRange.String())
 	}
 
 	var client *relay.Client
@@ -315,4 +336,19 @@ func sanitizeUTF8(s string) string {
 		s = strings.ReplaceAll(s, "\x00", "")
 	}
 	return s
+}
+
+// sanitizeErrorText 清洗配置或 fd 初始化阶段的错误信息，压缩换行并截断超长输出。
+func sanitizeErrorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	text := sanitizeUTF8(err.Error())
+	text = strings.ReplaceAll(text, "\r", " ")
+	text = strings.ReplaceAll(text, "\n", " ")
+	text = strings.TrimSpace(text)
+	if len(text) > 256 {
+		text = text[:256] + "..."
+	}
+	return text
 }

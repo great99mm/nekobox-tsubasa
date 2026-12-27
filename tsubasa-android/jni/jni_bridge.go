@@ -75,4 +75,12 @@ func tsubasaSupportsCap312() C.int {
 	return 0
 }
 
+//export tsubasaSupportsV313
+func tsubasaSupportsV313() C.int {
+	if engine.SupportsV313Caps() {
+		return 1
+	}
+	return 0
+}
+
 func main() {}
